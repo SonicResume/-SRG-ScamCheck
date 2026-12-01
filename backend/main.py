@@ -7,16 +7,20 @@ import os
 import pickle
 import re
 import tempfile
+import hashlib
 import subprocess
+import shutil
+import imageio_ffmpeg
 from datetime import datetime, timezone
 from urllib.parse import urlparse
-from voice_model import voice_model
+
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FFMPEG_BIN = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 
 MODEL_PATH = os.path.join(MODELS_DIR, "spam_model.pkl")
@@ -66,7 +70,7 @@ def normalize_for_transcription(input_path, suffix):
 
     subprocess.run(
         [
-            "ffmpeg",
+            FFMPEG_BIN,
             "-y",
             "-i", input_path,
             "-ac", "1",
@@ -82,23 +86,70 @@ def normalize_for_transcription(input_path, suffix):
 
 
 def transcribe_audio(path):
+    import numpy as np
+
+    audio = subprocess.run(
+        [
+            FFMPEG_BIN, "-nostdin", "-v", "error",
+            "-i", path,
+            "-t", "301",
+            "-ac", "1",
+            "-ar", "16000",
+            "-f", "f32le", "pipe:1"
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+
+    waveform = np.frombuffer(
+        audio.stdout, dtype=np.float32
+    ).copy()
+
+    if waveform.size > 300 * 16000:
+        raise HTTPException(
+            status_code=413,
+            detail="Maximum recording duration is 5 minutes."
+        )
+
+    if waveform.size < 1600:
+        raise HTTPException(
+            status_code=422,
+            detail="Audio is too short."
+        )
+
     segments, info = transcriber.transcribe(
-        path,
+        waveform,
         beam_size=5,
         vad_filter=True,
     )
+
+    timestamps = [
+        {
+            "start": round(x.start, 2),
+            "end": round(x.end, 2),
+            "text": x.text.strip(),
+        }
+        for x in segments if x.text.strip()
+    ]
+
     return {
         "transcript": " ".join(
-            x.text.strip() for x in segments if x.text.strip()
+            x["text"] for x in timestamps
         ),
         "language": info.language,
-        "language_probability": round(float(info.language_probability), 4),
+        "language_probability": round(
+            float(info.language_probability), 4
+        ),
+        "duration": round(waveform.size / 16000, 2),
+        "segments": timestamps,
     }
+
 
 # ============================================================
 # APP
 # ============================================================
-from voice_model import voice_model
+
 
 
 app = FastAPI(
@@ -215,96 +266,93 @@ class FeedbackData(BaseModel):
 def voice_health():
     return {
         "status": "ok",
-        "service": "voice-scam-classifier",
-        "device": str(voice_model.encoder.device),
+        "service": "voice-scam-analysis",
+        "transcription": "faster-whisper",
+        "authenticity_detection": "not_assessed",
     }
 
 
 @app.post("/api/analyze-audio")
-async def analyze_audio(audio: UploadFile = File(...)):
-    if not audio.filename:
-        raise HTTPException(status_code=400, detail="Audio filename is missing")
+def analyze_audio(audio: UploadFile = File(...)):
+    suffix = os.path.splitext(audio.filename or "")[1].lower()
 
-    suffix = os.path.splitext(audio.filename)[1].lower()
-
-    allowed_extensions = {
-        ".wav",
-        ".flac",
-        ".mp3",
-        ".m4a",
-        ".ogg",
-        ".webm",
-        ".mp4",
-        ".mov",
-        ".mkv",
+    allowed = {
+        ".wav", ".flac", ".mp3", ".m4a",
+        ".ogg", ".webm", ".mp4", ".mov",
+        ".mkv", ".aac"
     }
 
-    if suffix not in allowed_extensions:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Unsupported audio format. "
-                "Supported formats: WAV, FLAC, MP3, M4A, OGG, WEBM."
-            ),
-        )
+    if suffix not in allowed:
+        raise HTTPException(400, "Unsupported media format")
 
     temp_path = None
-    normalized_path = None
+    max_bytes = 25 * 1024 * 1024
 
     try:
-        audio_bytes = await audio.read()
+        content = audio.file.read(max_bytes + 1)
 
-        if not audio_bytes:
-            raise HTTPException(
-                status_code=400,
-                detail="Audio file is empty",
-            )
+        if not content:
+            raise HTTPException(400, "Empty recording")
 
-        fd, temp_path = tempfile.mkstemp(suffix=suffix)
-        os.close(fd)
+        if len(content) > max_bytes:
+            raise HTTPException(413, "Maximum upload is 25 MB")
 
-        with open(temp_path, "wb") as f:
-            f.write(audio_bytes)
+        evidence_hash = hashlib.sha256(content).hexdigest()
 
-        transcription_path, normalized_path = normalize_for_transcription(
-            temp_path,
-            suffix,
-        )
+        with tempfile.NamedTemporaryFile(
+            suffix=suffix, delete=False
+        ) as f:
+            temp_path = f.name
+            f.write(content)
 
-        transcription = transcribe_audio(transcription_path)
+        transcription = transcribe_audio(temp_path)
+        text = transcription["transcript"].strip()
 
-        if not transcription["transcript"]:
-            raise HTTPException(
-                status_code=422,
-                detail="No speech could be detected in the audio.",
-            )
+        if not text:
+            raise HTTPException(422, "No speech detected")
 
-        result = voice_model.predict_file(temp_path)
+        if len(text) > MAX_TEXT_LENGTH:
+            raise HTTPException(422, "Transcript exceeds analysis limit")
+
+        if transcription["language"] == "en":
+            result = analyze_text(TextData(text=text))
+        else:
+            result = {
+                "risk_score": None,
+                "probability": None,
+                "label": "Not assessed",
+                "category": "Unassessed",
+                "insights": [],
+                "recommended_action":
+                    "Transcription completed. Scam scoring currently supports English."
+            }
 
         return {
-            "filename": audio.filename,
-            "mimetype": audio.content_type,
             **transcription,
             **result,
+            "filename": audio.filename,
+            "sha256": evidence_hash,
+            "analyzed_at": datetime.now(timezone.utc).isoformat(),
+            "authenticity": "not_assessed",
+            "analysis_method": "transcript",
+            "disclaimer":
+                "Risk indicators are not proof of fraud or voice authenticity."
         }
 
     except HTTPException:
         raise
-
+    except subprocess.CalledProcessError:
+        raise HTTPException(422, "Unable to decode recording")
+    except subprocess.TimeoutExpired:
+        raise HTTPException(422, "Audio decoding timed out")
     except Exception as exc:
-        print(f"Audio analysis failed: {exc}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Audio analysis failed: {str(exc)}",
-        )
-
+        __import__("traceback").print_exc()
+        raise HTTPException(500, "Audio analysis failed")
     finally:
-        for cleanup_path in (normalized_path, temp_path):
-            if cleanup_path and os.path.exists(cleanup_path):
-                try:
-                    os.remove(cleanup_path)
-                except OSError:
-                    pass
+        audio.file.close()
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
 
 @app.get("/")
 def read_root():
