@@ -58,6 +58,57 @@ app.use(
   })
 );
 
+
+// SRG_ACCOUNT_ACCESS_GATE
+app.use("/api", async (req, res, next) => {
+  if (req.method === "OPTIONS") return next();
+
+  const authorization = req.headers.authorization;
+
+  if (!authorization || !authorization.startsWith("Bearer ")) {
+    return res.status(401).json({
+      error: "Sign in to ScamCheck."
+    });
+  }
+
+  try {
+    const response = await fetch(
+      "https://billing-service-qorj.onrender.com/apps/scamcheck/subscription",
+      {
+        headers: { Authorization: authorization },
+        signal: AbortSignal.timeout(30000)
+      }
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      return res.status(401).json({
+        error: "Authentication required."
+      });
+    }
+
+    if (!response.ok) {
+      return res.status(503).json({
+        error: "Account verification unavailable."
+      });
+    }
+
+    const account = await response.json();
+
+    if (account.accountDeleted || account.deletionPending) {
+      return res.status(403).json({
+        error: "ScamCheck account closed or closure pending."
+      });
+    }
+
+    return next();
+
+  } catch {
+    return res.status(503).json({
+      error: "Account verification unavailable."
+    });
+  }
+});
+
 app.use(express.json({ limit: "15mb" }));
 
 // =========================
