@@ -111,6 +111,61 @@ app.use("/api", async (req, res, next) => {
 
 app.use(express.json({ limit: "15mb" }));
 
+// SRG_FREE_AUDIT_QUOTA
+app.use("/api", async (req, res, next) => {
+  const auditRoutes = [
+    "/analyze",
+    "/analyze-audio",
+    "/check-url",
+    "/ai",
+    "/ollama"
+  ];
+
+  if (
+    req.method !== "POST" ||
+    !auditRoutes.includes(req.path.replace(/\/$/, "").toLowerCase())
+  ) {
+    return next();
+  }
+
+  try {
+    const response = await fetch(
+      "https://billing-service-qorj.onrender.com/apps/scamcheck/consume-credit",
+      {
+        method: "POST",
+        headers: {
+          Authorization: req.headers.authorization || ""
+        },
+        signal: AbortSignal.timeout(30000)
+      }
+    );
+
+    if (response.status === 402) {
+      return res.status(402).json({
+        error: "Your 20 free checks are exhausted. Upgrade to continue.",
+        upgradeRequired: true
+      });
+    }
+
+    if (!response.ok) {
+      return res.status(
+        [401, 403].includes(response.status)
+          ? response.status : 503
+      ).json({
+        error: "Unable to authorize audit."
+      });
+    }
+
+    return next();
+  } catch {
+    return res.status(503).json({
+      error: "Credit verification unavailable."
+    });
+  }
+});
+
+
+
 // =========================
 // HEALTH CHECK
 // =========================
